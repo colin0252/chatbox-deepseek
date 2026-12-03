@@ -1,0 +1,336 @@
+可以，而且自研正好能解决前面所有痛点——关键在于 **File Provider 扩展**：它让共享以“位置”的形式常驻在系统「文件」里，由 iOS 负责挂载和重连，不再是临时会话。
+
+下面是完整方案，可直接当设计文档用。
+
+---
+
+# 一、先明确要解决什么
+
+| 现有问题 | 自研怎么解 |
+|---|---|
+| 服务器一会儿就消失 | File Provider 扩展 → 在「文件」里是常驻位置，用户点开自动重连 |
+| 「内容不可用」 | 自己控制 SMB 枚举逻辑：直接 tree connect 到 `\\host\iPhone`，跳过共享枚举 |
+| 密码每次重输 | Keychain 保存，扩展与主 App 共享 |
+| 不能后台传 | 自己实现传输队列 + `BGProcessingTask`（HTTP 方案还能用 `URLSession` 后台传输） |
+| 不能自动备份相册 | `PhotoKit` 监听新照片，自动上传 |
+
+---
+
+# 二、两条路线（推荐 B）
+
+| | 路线 A：SMB 客户端 | 路线 B：自建 WebDAV 服务 |
+|---|---|---|
+| 协议 | SMB2/3 | HTTP + WebDAV |
+| 客户端依赖 | `AMSMB2`（Swift 封装 libsmb2） | 系统 `URLSession`，零第三方依赖 |
+| 服务端 | 用现有 Windows 共享 | 在电脑上跑 `rclone serve webdav` 或自写 Go 服务 |
+| 实现难度 | 中高（SMB 会话、加密、方言协商） | **低**（就是 HTTP 请求） |
+| 后台传输 | 要自己管 | `URLSession` 后台 session，系统托管，最稳 |
+| 上架风险 | libsmb2 是 LGPL，静态链接要合规处理 | 无 |
+| 能否进系统「文件」 | 能 | 能 |
+
+**建议：先做 B。** Windows 那边跑一行命令就是一个 WebDAV 服务器，客户端全是普通 HTTP，File Provider 好写得多，后台传输还免费送你。
+
+```powershell
+# 电脑上装 rclone（单文件 exe），把 100G 的 X:\Files 暴露成 WebDAV
+rclone serve webdav "X:\Files" --addr :8080 --user iphone --pass Iphone2026 --read-only=false
+```
+
+---
+
+# 三、功能清单
+
+**MVP（先跑通）**
+- 服务器配置页：地址、端口、账号、密码，Keychain 存储
+- 目录浏览：列表、进入、返回、下拉刷新
+- 下载到本地、上传文件、新建文件夹、重命名、删除
+- 单文件进度显示
+
+**P1（体验）**
+- File Provider 扩展 → 「文件」App 常驻位置
+- 传输队列：并发 2、失败重试、断点续传（HTTP Range）
+- 缩略图（图片/视频首帧）
+- 收藏目录、最近访问
+
+**P2（杀手功能）**
+- 相册自动备份：`PHPhotoLibrary` 变更监听 → 后台批量上传 → 记录已传清单（防重复）
+- 离线固定（File Provider working set）
+- 多服务器配置、局域网自动发现（`NetService`/Bonjour）
+
+---
+
+# 四、架构
+
+```
+┌──────────── iPhone ────────────┐
+│ 主 App (SwiftUI)               │
+│  ├─ 服务器配置 / 浏览 / 传输UI  │
+│  ├─ Keychain（App Group 共享）  │
+│  └─ 传输引擎 (URLSession)       │
+│                                │
+│ File Provider 扩展             │
+│  ├─ Item / Enumerator          │
+│  ├─ fetchContents → 下载到临时目录│
+│  └─ createItem → 上传           │
+└───────────┬────────────────────┘
+            │ HTTP (WebDAV) / SMB
+┌───────────┴────────────────────┐
+│ Windows PC 192.168.137.1:8080  │
+│  rclone serve webdav X:\Files  │
+└────────────────────────────────┘
+```
+
+工程结构：
+
+```
+iPhoneDrive.xcodeproj
+├─ App/                    (SwiftUI, iOS 16+)
+│   ├─ ServerListView.swift
+│   ├─ BrowserView.swift
+│   ├─ TransferManager.swift   → 用 actor 管队列
+│   └─ Keychain.swift
+├─ FileProviderExt/
+│   ├─ FileProviderExtension.swift   (NSFileProviderReplicatedExtension)
+│   ├─ Item.swift                    (NSFileProviderItem)
+│   └─ Enumerator.swift
+└─ Shared/
+    ├─ WebDAVClient.swift   ← 主 App 和扩展都 import
+    └─ AppGroup.swift
+```
+
+---
+
+# 五、关键实现
+
+## 5.1 Keychain（App Group 共享）
+
+```swift
+struct Credential { let user: String; let pass: String }
+
+enum Keychain {
+    static let group = "group.com.you.iphonedrive"   // 两个 target 都要勾 App Groups
+
+    static func save(_ c: Credential, server: String) { /* SecItemAdd/Update */ }
+    static func load(server: String) -> Credential? { /* SecItemCopyMatching */ }
+}
+```
+
+## 5.2 WebDAV 客户端（几十行就够）
+
+```swift
+struct WebDAVClient {
+    let base: URL
+    let auth: String      // "Basic " + base64("iphone:Iphone2026")
+
+    func list(_ path: String) async throws -> [RemoteEntry] {
+        var req = URLRequest(url: base.appendingPathComponent(path))
+        req.httpMethod = "PROPFIND"
+        req.setValue("1", forHTTPHeaderField: "Depth")
+        req.setValue(auth, forHTTPHeaderField: "Authorization")
+        req.setValue(#"<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>
+            <d:displayname/><d:getcontentlength/><d:getlastmodified/><d:resourcetype/>
+            </d:prop></d:propfind>"#, forHTTPHeaderField: "Content-Type")
+
+        let (data, _) = try await URLSession.shared.data(for: req)
+        return WebDAVParser.parseMultistatus(data)   // 用 XMLParser 解析
+    }
+
+    func download(_ path: String, to local: URL) async throws {
+        var req = URLRequest(url: base.appendingPathComponent(path))
+        req.setValue(auth, forHTTPHeaderField: "Authorization")
+        let (tmp, _) = try await URLSession.shared.download(for: req)
+        try FileManager.default.moveItem(at: tmp, to: local)
+    }
+
+    func upload(_ local: URL, to path: String) async throws {
+        var req = URLRequest(url: base.appendingPathComponent(path))
+        req.httpMethod = "PUT"
+        req.setValue(auth, forHTTPHeaderField: "Authorization")
+        req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
+        _ = try await URLSession.shared.upload(for: req, fromFile: local)  // 大文件自动流式
+    }
+}
+```
+
+> 如果坚持做 SMB 路线，把这里换成 `AMSMB2`：`SMB2Manager(url:credential:)` → `connectShare(name: "iPhone")` → `contentsOfDirectory(atPath:)` / `write(data:toPath:)`。注意 AMSMB2 的 API 名以仓库 README 为准，且 **不要**在服务端开 `EncryptData`（libsmb2 对 SMB3 加密支持有限）。
+
+## 5.3 File Provider 扩展（核心，决定“常驻”）
+
+Xcode 新建 target：**File Provider Extension**，得到 `FileProviderExtension.swift`。iOS 16+ 用 `NSFileProviderReplicatedExtension`（老的非 replicated 已弃用）。
+
+```swift
+import FileProvider
+
+final class FileProviderExtension: NSFileProviderReplicatedExtension {
+    let client: WebDAVClient          // 从 App Group 读配置
+
+    required init(domain: NSFileProviderDomain) {
+        self.client = AppGroup.sharedClient(for: domain)
+        super.init()
+    }
+
+    func invalidate() {}
+
+    func item(for identifier: NSFileProviderItemIdentifier,
+              request: NSFileProviderRequest,
+              completionHandler: @escaping (NSFileProviderItem?, Error?) -> Void)
+        -> Progress {
+        // identifier 映射到远程路径；根目录用 .rootContainer
+        Task {
+            do { completionHandler(try await makeItem(identifier), nil) }
+            catch { completionHandler(nil, NSFileProviderError(.noSuchItem)) }
+        }
+        return Progress()
+    }
+
+    func fetchContents(for itemIdentifier: NSFileProviderItemIdentifier,
+                       version requestedVersion: NSFileProviderItemVersion?,
+                       request: NSFileProviderRequest,
+                       completionHandler: @escaping (URL?, NSFileProviderItem?, Error?) -> Void)
+        -> Progress {
+        let progress = Progress(totalUnitCount: 1)
+        Task {
+            let tmp = FileManager.default.temporaryDirectory
+                .appendingPathComponent(itemIdentifier.rawValue)
+            do {
+                try await client.download(remotePath(for: itemIdentifier), to: tmp)
+                completionHandler(tmp, try await makeItem(itemIdentifier), nil)
+            } catch {
+                completionHandler(nil, nil, error)
+            }
+        }
+        return progress
+    }
+
+    func createItem(basedOn itemTemplate: NSFileProviderItem,
+                    fields: NSFileProviderItemFields,
+                    contents url: URL?,
+                    options: NSFileProviderCreateItemOptions = [],
+                    request: NSFileProviderRequest,
+                    completionHandler: @escaping (NSFileProviderItem?, NSFileProviderItemFields, Bool, Error?) -> Void)
+        -> Progress {
+        Task {
+            do {
+                if let url { try await client.upload(url, to: remotePath(for: itemTemplate)) }
+                else { try await client.mkdir(remotePath(for: itemTemplate)) }
+                completionHandler(itemTemplate, [], false, nil)
+            } catch { completionHandler(nil, [], false, error) }
+        }
+        return Progress()
+    }
+
+    func modifyItem(...) -> Progress { /* rename/move/overwrite */ }
+    func deleteItem(...) -> Progress { /* DELETE */ }
+
+    func enumerator(for containerItemIdentifier: NSFileProviderItemIdentifier,
+                    request: NSFileProviderRequest) throws -> NSFileProviderEnumerator {
+        return Enumerator(client: client, container: containerItemIdentifier)
+    }
+}
+```
+
+Item 类只要实现协议里的只读属性：
+
+```swift
+struct Item: NSFileProviderItem {
+    var itemIdentifier: NSFileProviderItemIdentifier
+    var parentItemIdentifier: NSFileProviderItemIdentifier
+    var filename: String
+    var contentType: UTType
+    var documentSize: NSNumber?
+    var itemVersion: NSFileProviderItemVersion
+    var capabilities: NSFileProviderItemCapabilities { [.allowsReading, .allowsWriting,
+        .allowsRenaming, .allowsDeleting, .allowsAddingSubItems] }
+    var contentModificationDate: Date?
+}
+```
+
+Enumerator：
+
+```swift
+final class Enumerator: NSObject, NSFileProviderEnumerator {
+    func enumerateItems(for observer: NSFileProviderEnumerationObserver,
+                        startingAt page: NSFileProviderPage) {
+        Task {
+            let entries = try await client.list(container)
+            observer.didEnumerate(entries.map { Item($0) })
+            observer.finishEnumerating(upTo: nil)   // 数据少就一次给完
+        }
+    }
+    func enumerateChanges(for observer: NSFileProviderChangeObserver,
+                          from anchor: NSFileProviderSyncAnchor) {
+        // 先做全量：didUpdate + finishEnumeratingChanges(upTo: anchor, moreComing: false)
+    }
+}
+```
+
+注册 domain（主 App 启动时调一次）：
+
+```swift
+let domain = NSFileProviderDomain(identifier: .init("smb-iphone"),
+                                  displayName: "iPhone 100G")
+NSFileProviderManager.add(domain) { error in
+    // 成功后引导用户：文件 App → 浏览 → ••• → 编辑 → 打开 "iPhone 100G"
+}
+```
+
+Info.plist 关键项（Xcode 模板会生成，确认一下）：
+
+```xml
+NSExtensionPointIdentifier = com.apple.fileprovider-nonui
+NSExtensionPrincipalClass  = $(PRODUCT_MODULE_NAME).FileProviderExtension
+```
+
+## 5.4 后台与保活
+
+- File Provider 扩展由系统按需唤醒，**不要**在里面开常驻定时器。
+- 相册备份用 `BGProcessingTaskRequest`（`requiresExternalPower = false`），注册 `BGTaskScheduler`。
+- 大批量上传用 `URLSession` 的 background configuration，App 被杀也能续传：
+
+```swift
+let cfg = URLSessionConfiguration.background(withIdentifier: "com.you.upload")
+cfg.isDiscretionary = false
+cfg.sessionSendsLaunchEvents = true
+let session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+```
+
+## 5.5 错误处理（直接对应我们踩过的坑）
+
+| 现象 | 处理 |
+|---|---|
+| 401 / 403 | 提示密码错，清 Keychain 重输 |
+| `NSFileProviderError(.notAuthenticated)` | 扩展里触发重新认证流程 |
+| 超时 | 支持 Range 续传，指数退避重试 3 次 |
+| 目录为空但请求成功 | 检查 path 编码（中文目录要 percent-encode） |
+
+---
+
+# 六、Windows 端配合
+
+1. **别开 SMB 加密**：`Set-SmbServerConfiguration -EncryptData $true` 会让 libsmb2 客户端失败（走 WebDAV 路线则无关）。
+2. **地址固定**：热点场景固定 `192.168.137.1`；走路由器就给电脑绑静态 IP。
+3. **电源**：`powercfg /change standby-timeout-ac 0`，否则电脑睡眠就断。
+4. **WebDAV 服务开机自启**：
+   ```powershell
+   # 用 nssm 或计划任务把 rclone 注册成服务，随开机运行
+   rclone serve webdav "X:\Files" --addr :8080 --user iphone --pass Iphone2026
+   ```
+   防火墙放行 8080：`New-NetFirewallRule -DisplayName "WebDAV 8080" -Direction Inbound -LocalPort 8080 -Protocol TCP -Action Allow -Profile Private`
+5. **VHD 挂载**：已有 `iPhone-VHD-Mount` 计划任务，保持不变。
+
+---
+
+# 七、现实成本（先看清再动手）
+
+| 项 | 说明 |
+|---|---|
+| 开发环境 | **必须有 Mac + Xcode 16**，Windows 上无法编译 iOS App |
+| 签名 | 免费 Apple ID：App 7 天过期，需重装；付费开发者 $99/年才长期 |
+| 工作量（熟手） | 路线 B 的 MVP：**3–5 天**；加 File Provider：**+1–2 周**（坑最多） |
+| 工作量（新手） | MVP 2–3 周，File Provider 再 2–4 周 |
+| 测试 | File Provider 只能真机测，模拟器行为不一致 |
+
+如果只是想“能稳定用”，`FE File Explorer` 十分钟搞定；如果是想练手/长期自用，按上面 B 路线走，做出来的东西会比任何现成 App 都贴合你的场景（尤其是相册自动备份那块）。
+
+---
+
+要不要我先把 Windows 侧的 WebDAV 服务搭起来（rclone + 开机自启 + 防火墙），这样你写客户端时随时有真环境可测？你只需要告诉我走 `8080` 这个端口行不行。
